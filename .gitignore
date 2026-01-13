@@ -1,0 +1,44 @@
+# Build artifacts
+/build/
+/build_*/
+/build_psram40/
+/build_psram40b/
+
+# ESP-IDF / CMake generated files
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+project_description.json
+
+# SDK / configs and environment files (may contain secrets)
+sdkconfig
+sdkconfig.*
+config.env
+*.env
+
+# Flash / flasher argument files
+app-flash_args
+bootloader-flash_args
+flash_app_args
+flash_args
+flash_args.in
+flash_bootloader_args
+flash_project_args
+partition-table-flash_args
+flasher_args.json
+
+# Common editor/IDE files
+/.vscode/
+.idea/
+*.swp
+*.swo
+*.log
+
+# Python
+__pycache__/
+venv/
+env/
+
+# Misc
+*.tmp
+*.bak

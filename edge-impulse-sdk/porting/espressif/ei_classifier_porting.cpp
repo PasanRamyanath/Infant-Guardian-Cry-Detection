@@ -57,7 +57,9 @@ EI_WEAK_FN EI_IMPULSE_ERROR ei_run_impulse_check_canceled() {
 }
 
 EI_WEAK_FN EI_IMPULSE_ERROR ei_sleep(int32_t time_ms) {
-    vTaskDelay(time_ms / portTICK_RATE_MS);
+    if (time_ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(time_ms));
+    }
     return EI_IMPULSE_OK;
 }
 

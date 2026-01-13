@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Baby Cry Classifier</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+
+        .container {
+            background: white;
+            border-radius: 20px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            padding: 40px;
+            max-width: 600px;
+            width: 100%;
+        }
+
+        h1 {
+            color: #333;
+            text-align: center;
+            margin-bottom: 10px;
+            font-size: 2em;
+        }
+
+        .subtitle {
+            text-align: center;
+            color: #666;
+            margin-bottom: 30px;
+            font-size: 0.9em;
+        }
+
+        .upload-area {
+            border: 3px dashed #667eea;
+            border-radius: 15px;
+            padding: 40px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            margin-bottom: 20px;
+        }
+
+        .upload-area:hover {
+            border-color: #764ba2;
+            background: #f8f9ff;
+        }
+
+        .upload-area.dragover {
+            background: #e8ebff;
+            border-color: #764ba2;
+        }
+
+        .upload-icon {
+            font-size: 4em;
+            color: #667eea;
+            margin-bottom: 10px;
+        }
+
+        .upload-text {
+            color: #666;
+            font-size: 1.1em;
+            margin-bottom: 5px;
+        }
+
+        .upload-subtext {
+            color: #999;
+            font-size: 0.9em;
+        }
+
+        #fileInput {
+            display: none;
+        }
+
+        .file-info {
+            background: #f0f0f0;
+            padding: 15px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            display: none;
+        }
+
+        .file-info.active {
+            display: block;
+        }
+
+        .file-name {
+            font-weight: bold;
+            color: #333;
+            word-break: break-all;
+        }
+
+        .btn {
+            width: 100%;
+            padding: 15px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 10px;
+            font-size: 1.1em;
+            font-weight: bold;
+            cursor: pointer;
+            transition: transform 0.2s ease;
+            display: none;
+        }
+
+        .btn.active {
+            display: block;
+        }
+
+        .btn:hover {
+            transform: translateY(-2px);
+        }
+
+        .btn:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        .loading {
+            text-align: center;
+            padding: 20px;
+            display: none;
+        }
+
+        .loading.active {
+            display: block;
+        }
+
+        .spinner {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #667eea;
+            border-radius: 50%;
+            width: 50px;
+            height: 50px;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 10px;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+
+        .result {
+            margin-top: 30px;
+            padding: 25px;
+            background: #f8f9ff;
+            border-radius: 15px;
+            display: none;
+        }
+
+        .result.active {
+            display: block;
+        }
+
+        .result-title {
+            font-size: 1.2em;
+            color: #333;
+            margin-bottom: 15px;
+            font-weight: bold;
+        }
+
+        .prediction {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 20px;
+            background: white;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            border-left: 5px solid #667eea;
+        }
+
+        .prediction-label {
+            font-size: 1.8em;
+            font-weight: bold;
+            color: #667eea;
+            text-transform: capitalize;
+        }
+
+        .prediction-confidence {
+            font-size: 1.5em;
+            font-weight: bold;
+            color: #4caf50;
+        }
+
+        .probabilities {
+            margin-top: 15px;
+        }
+
+        .prob-item {
+            display: flex;
+            align-items: center;
+            margin-bottom: 10px;
+        }
+
+        .prob-label {
+            width: 120px;
+            font-weight: 600;
+            text-transform: capitalize;
+            color: #555;
+        }
+
+        .prob-bar-container {
+            flex: 1;
+            height: 25px;
+            background: #e0e0e0;
+            border-radius: 12px;
+            overflow: hidden;
+            margin: 0 10px;
+        }
+
+        .prob-bar {
+            height: 100%;
+            background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
+            transition: width 0.5s ease;
+            border-radius: 12px;
+        }
+
+        .prob-value {
+            width: 60px;
+            text-align: right;
+            font-weight: bold;
+            color: #333;
+        }
+
+        .error {
+            background: #ffe0e0;
+            color: #c00;
+            padding: 15px;
+            border-radius: 10px;
+            margin-top: 20px;
+            display: none;
+        }
+
+        .error.active {
+            display: block;
+        }
+
+        .reset-btn {
+            margin-top: 20px;
+            background: #6c757d;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🍼 Baby Cry Classifier</h1>
+        <p class="subtitle">Upload a baby cry audio file to identify the need</p>
+
+        <div class="upload-area" id="uploadArea">
+            <div class="upload-icon">🎵</div>
+            <div class="upload-text">Click to upload or drag & drop</div>
+            <div class="upload-subtext">WAV audio files only</div>
+        </div>
+
+        <input type="file" id="fileInput" accept=".wav,audio/wav">
+
+        <div class="file-info" id="fileInfo">
+            <div>Selected file:</div>
+            <div class="file-name" id="fileName"></div>
+        </div>
+
+        <button class="btn" id="predictBtn">Analyze Audio</button>
+        <div style="display:flex;gap:10px;margin-top:12px;">
+            <button class="btn active" id="startMicBtn" style="display:block;">Start Mic Stream</button>
+            <button class="btn" id="stopMicBtn" style="background:#6c757d;display:none;">Stop Mic Stream</button>
+        </div>
+
+        <div class="loading" id="loading">
+            <div class="spinner"></div>
+            <div>Analyzing audio...</div>
+        </div>
+
+        <div class="error" id="error"></div>
+
+        <div class="result" id="result">
+            <div class="result-title">Prediction Results</div>
+            
+            <div class="prediction">
+                <div>
+                    <div style="font-size: 0.9em; color: #666; margin-bottom: 5px;">Baby needs:</div>
+                    <div class="prediction-label" id="predictionLabel"></div>
+                </div>
+                <div class="prediction-confidence" id="confidence"></div>
+            </div>
+
+            <div class="probabilities">
+                <div style="font-weight: 600; margin-bottom: 10px; color: #555;">All Probabilities:</div>
+                <div id="probabilities"></div>
+            </div>
+
+            <button class="btn reset-btn" id="resetBtn">Upload Another File</button>
+        </div>
+    </div>
+
+    <script>
+        const uploadArea = document.getElementById('uploadArea');
+        const fileInput = document.getElementById('fileInput');
+        const fileInfo = document.getElementById('fileInfo');
+        const fileName = document.getElementById('fileName');
+        const predictBtn = document.getElementById('predictBtn');
+        const loading = document.getElementById('loading');
+        const result = document.getElementById('result');
+        const error = document.getElementById('error');
+        const resetBtn = document.getElementById('resetBtn');
+
+        let selectedFile = null;
+
+        const PROD_API = 'https://babycry-classifier.azurewebsites.net/api';
+        const _origin = window.location.origin;
+        let API_BASE;
+
+        if (_origin && _origin !== 'null' && !(_origin.startsWith && _origin.startsWith('file'))) {
+            
+            API_BASE = _origin + '/api';
+        } else {
+            
+            API_BASE = PROD_API;
+        }
+
+        
+        try {
+            const params = new URLSearchParams(window.location.search);
+            if (params.has('api')) {
+                API_BASE = params.get('api').replace(/\/$/, '');
+            }
+        } catch (e) {
+           
+        }
+
+       
+        uploadArea.addEventListener('click', () => {
+            fileInput.click();
+        });
+
+       
+        uploadArea.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            uploadArea.classList.add('dragover');
+        });
+
+        uploadArea.addEventListener('dragleave', () => {
+            uploadArea.classList.remove('dragover');
+        });
+
+        uploadArea.addEventListener('drop', (e) => {
+            e.preventDefault();
+            uploadArea.classList.remove('dragover');
+            
+            const files = e.dataTransfer.files;
+            if (files.length > 0) {
+                handleFile(files[0]);
+            }
+        });
+
+        // File selection
+        fileInput.addEventListener('change', (e) => {
+            if (e.target.files.length > 0) {
+                handleFile(e.target.files[0]);
+            }
+        });
+
+        function handleFile(file) {
+            if (!file.name.toLowerCase().endsWith('.wav')) {
+                showError('Please select a WAV audio file');
+                return;
+            }
+
+            selectedFile = file;
+            fileName.textContent = file.name;
+            fileInfo.classList.add('active');
+            predictBtn.classList.add('active');
+            result.classList.remove('active');
+            error.classList.remove('active');
+        }
+
+        
+        predictBtn.addEventListener('click', async () => {
+            if (!selectedFile) return;
+
+            const formData = new FormData();
+            formData.append('file', selectedFile);
+
+            predictBtn.style.display = 'none';
+            loading.classList.add('active');
+            error.classList.remove('active');
+
+            try {
+                const response = await fetch(API_BASE + '/predict', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const data = await response.json();
+
+                if (response.ok) {
+                    displayResults(data);
+                } else {
+                    showError(data.error || 'Prediction failed');
+                }
+            } catch (err) {
+                showError('Network error: ' + err.message);
+            } finally {
+                loading.classList.remove('active');
+            }
+        });
+
+        function displayResults(data) {
+            document.getElementById('predictionLabel').textContent = data.prediction;
+            document.getElementById('confidence').textContent = (data.confidence * 100).toFixed(1) + '%';
+
+            const probabilitiesDiv = document.getElementById('probabilities');
+            probabilitiesDiv.innerHTML = '';
+
+            const classes = ['awake', 'diaper', 'hug', 'hungry', 'sleepy', 'uncomfortable'];
+            
+            
+            const probData = classes.map((cls, idx) => ({
+                label: cls,
+                value: data.probs[idx]
+            })).sort((a, b) => b.value - a.value);
+
+            probData.forEach(item => {
+                const probItem = document.createElement('div');
+                probItem.className = 'prob-item';
+                probItem.innerHTML = `
+                    <div class="prob-label">${item.label}</div>
+                    <div class="prob-bar-container">
+                        <div class="prob-bar" style="width: ${item.value * 100}%"></div>
+                    </div>
+                    <div class="prob-value">${(item.value * 100).toFixed(1)}%</div>
+                `;
+                probabilitiesDiv.appendChild(probItem);
+            });
+
+            result.classList.add('active');
+        }
+
+        function showError(message) {
+            error.textContent = message;
+            error.classList.add('active');
+            predictBtn.classList.add('active');
+        }
+
+        resetBtn.addEventListener('click', () => {
+            selectedFile = null;
+            fileInput.value = '';
+            fileInfo.classList.remove('active');
+            predictBtn.classList.remove('active');
+            result.classList.remove('active');
+            error.classList.remove('active');
+        });
+
+        
+        const startMicBtn = document.getElementById('startMicBtn');
+        const stopMicBtn = document.getElementById('stopMicBtn');
+        let mediaRecorder = null;
+        let micStream = null;
+        let audioContext = null;
+        let recordingInterval = null;
+
+        startMicBtn.addEventListener('click', async () => {
+            try {
+                micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                startMicBtn.style.display = 'none';
+                stopMicBtn.style.display = 'block';
+                showStatus('Microphone streaming started — sending 10s clips');
+                
+                
+                startRecordingCycle();
+            } catch (e) {
+                showError('Microphone error: ' + e.message);
+            }
+        });
+
+        function startRecordingCycle() {
+            if (!micStream) return;
+            
+            mediaRecorder = new MediaRecorder(micStream);
+            const chunks = [];
+
+            mediaRecorder.addEventListener('dataavailable', (ev) => {
+                if (ev.data && ev.data.size > 0) {
+                    chunks.push(ev.data);
+                }
+            });
+
+            mediaRecorder.addEventListener('stop', async () => {
+                if (chunks.length === 0) return;
+                
+                try {
+                    const blob = new Blob(chunks, { type: chunks[0].type });
+                    const wavBlob = await convertToWav(blob);
+                    await sendClip(wavBlob);
+                } catch (e) {
+                    showError('Mic clip error: ' + e.message);
+                }
+
+                
+                if (micStream && stopMicBtn.style.display !== 'none') {
+                    setTimeout(startRecordingCycle, 100);
+                }
+            });
+
+            mediaRecorder.start();
+            
+            
+            setTimeout(() => {
+                if (mediaRecorder && mediaRecorder.state === 'recording') {
+                    mediaRecorder.stop();
+                }
+            }, 10000);
+        }
+
+        stopMicBtn.addEventListener('click', () => {
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                mediaRecorder.stop();
+            }
+            if (micStream) {
+                micStream.getTracks().forEach(t => t.stop());
+                micStream = null;
+            }
+            startMicBtn.style.display = 'block';
+            stopMicBtn.style.display = 'none';
+            showStatus('Microphone streaming stopped');
+        });
+
+        function showStatus(msg) {
+            error.textContent = msg;
+            error.classList.add('active');
+            error.style.background = '#e8f4ff';
+            error.style.color = '#055160';
+        }
+
+        
+        async function convertToWav(blob) {
+            if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            const arrayBuffer = await blob.arrayBuffer();
+            const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+            const wavBuffer = encodeWAV(audioBuffer);
+            return new Blob([wavBuffer], { type: 'audio/wav' });
+        }
+
+        
+        function encodeWAV(audioBuffer) {
+            const numChannels = Math.min(1, audioBuffer.numberOfChannels);
+            const sampleRate = audioBuffer.sampleRate;
+            const samples = audioBuffer.getChannelData(0); // mono
+            const buffer = new ArrayBuffer(44 + samples.length * 2);
+            const view = new DataView(buffer);
+
+            function writeString(view, offset, string) {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            }
+
+             writeString(view, 0, 'RIFF');
+             view.setUint32(4, 36 + samples.length * 2, true);
+             writeString(view, 8, 'WAVE');
+             writeString(view, 12, 'fmt ');
+             view.setUint32(16, 16, true);
+             view.setUint16(20, 1, true);
+             view.setUint16(22, numChannels, true);
+             view.setUint32(24, sampleRate, true);
+             view.setUint32(28, sampleRate * numChannels * 2, true);
+             view.setUint16(32, numChannels * 2, true);
+             view.setUint16(34, 16, true);
+             writeString(view, 36, 'data');
+             view.setUint32(40, samples.length * 2, true);
+
+            
+            let offset = 44;
+            for (let i = 0; i < samples.length; i++, offset += 2) {
+                let s = Math.max(-1, Math.min(1, samples[i]));
+                view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+            }
+
+            return view;
+        }
+
+        async function sendClip(wavBlob) {
+            const formData = new FormData();
+            formData.append('file', wavBlob, 'mic.wav');
+            try {
+                const resp = await fetch(API_BASE + '/predict', { method: 'POST', body: formData });
+                const data = await resp.json();
+                if (resp.ok) {
+                   
+                    const label = data.prediction || 'unknown';
+                    const conf = (data.confidence || 0) * 100;
+                    showStatus(`Clip sent — prediction: ${label} (${conf.toFixed(1)}%)`);
+                } else {
+                    showError('Server error: ' + (data.error || resp.statusText));
+                }
+            } catch (e) {
+                showError('Network error sending clip: ' + e.message);
+            }
+        }
+    </script>
+</body>
+</html>

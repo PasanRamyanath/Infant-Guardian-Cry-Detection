@@ -1,0 +1,21 @@
+menu "Baby Cry Detector"
+
+    config BABY_CRY_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            SSID for the WiFi network to connect to.
+
+    config BABY_CRY_WIFI_PASSWORD
+        string "WiFi Password"
+        default ""
+        help
+            Password for the WiFi network.
+
+    config BABY_CRY_AZURE_API_URL
+        string "Azure prediction URL"
+        default "https://babycry-classifier.azurewebsites.net/api/predict"
+        help
+            Full URL for the Azure endpoint that accepts multipart/form-data with field name 'file'.
+
+endmenu
