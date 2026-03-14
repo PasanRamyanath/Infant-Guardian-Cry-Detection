@@ -13,19 +13,26 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
+#include <ctype.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/event_groups.h"
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "mqtt_client.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_rom_sys.h"
+#include "mbedtls/base64.h"
+#include "mbedtls/md.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
 #include "driver/i2s_pdm.h"
@@ -39,6 +46,8 @@
 #include "edge-impulse-sdk/dsp/numpy.hpp"
 
 static const char *TAG = "BABY_CRY";
+static const char *TEMP_TAG = "TEMP";
+static const char *MQTT_TAG = "IOTC";
 
 static const char *wifi_authmode_to_str(wifi_auth_mode_t authmode) {
     switch (authmode) {
@@ -267,13 +276,36 @@ static bool wifi_scan_and_log_target_ap(const char *ssid, wifi_ap_record_t *out_
 #define CONFIG_BABY_CRY_AZURE_API_URL "https://babycry-classifier.azurewebsites.net/api/predict"
 #endif
 
+#ifndef CONFIG_BABY_CRY_IOTC_ID_SCOPE
+#define CONFIG_BABY_CRY_IOTC_ID_SCOPE "0ne01015F43"
+#endif
+
+#ifndef CONFIG_BABY_CRY_IOTC_DEVICE_ID
+#define CONFIG_BABY_CRY_IOTC_DEVICE_ID "kqofyk435t"
+#endif
+
+#ifndef CONFIG_BABY_CRY_IOTC_PRIMARY_KEY
+#define CONFIG_BABY_CRY_IOTC_PRIMARY_KEY "rCFgHSP3b1lko98VdwgiGhvGwbx4DFyT/mZqoJGrbk4="
+#endif
+
 // WiFi credentials are hardcoded (per request).
 // Note: this stores credentials in the firmware binary.
-static const char *WIFI_SSID = "";
-static const char *WIFI_PASS = "";
+static const char *WIFI_SSID = "pasan";
+static const char *WIFI_PASS = "lello123";
 
 // Azure prediction URL remains configurable via menuconfig.
 #define AZURE_API_URL CONFIG_BABY_CRY_AZURE_API_URL
+
+// Azure IoT Central/DPS configuration
+#define IOTC_ID_SCOPE CONFIG_BABY_CRY_IOTC_ID_SCOPE
+#define IOTC_DEVICE_ID CONFIG_BABY_CRY_IOTC_DEVICE_ID
+#define IOTC_ENROLLMENT_KEY CONFIG_BABY_CRY_IOTC_PRIMARY_KEY
+#define DPS_GLOBAL_ENDPOINT "global.azure-devices-provisioning.net"
+
+#define DPS_REGISTER_RID "1"
+#define DPS_QUERY_RID "2"
+#define DPS_DONE_BIT BIT0
+#define DPS_FAIL_BIT BIT1
 
 // I2S Configuration for microphone
 #define I2S_PORT            I2S_NUM_0
@@ -302,6 +334,15 @@ static const char *WIFI_PASS = "";
 #define I2S_DATA_IN_PIN     22          // Data input (SD)
 #endif
 
+// XIAO ESP32-S3 Sense: board pin D3 maps to ESP32 GPIO4.
+#define DHT11_PIN 4
+
+// Relay control (5V relay module input from ESP32 GPIO).
+// Update this pin to the GPIO you wire to IN1 on the relay module.
+#define RELAY_IN1_PIN 5
+// Most 5V relay modules are active-low: GPIO LOW -> relay ON.
+#define RELAY_ACTIVE_LOW 1
+
 // Detection configuration
 #define CRY_CONFIDENCE_THRESHOLD    0.6f    // Minimum confidence to consider as crying
 #define AUDIO_CAPTURE_DURATION_SEC  10      // Seconds of audio to capture for Azure
@@ -315,13 +356,933 @@ static const char *WIFI_PASS = "";
 
 static int16_t *audio_buffer_local = nullptr;       // Buffer for local inference (1 second)
 static int16_t *audio_buffer_azure = nullptr;       // Buffer for 10-second capture
+static int16_t *audio_buffer_upload = nullptr;      // Snapshot buffer for async Azure upload
 
 static i2s_chan_handle_t i2s_rx_handle = nullptr;
 
 static SemaphoreHandle_t audio_mutex = nullptr;
+static SemaphoreHandle_t azure_upload_mutex = nullptr;
+static TaskHandle_t azure_upload_task_handle = nullptr;
+static volatile bool azure_upload_pending = false;
 static volatile bool is_capturing_for_azure = false;
 static volatile bool wifi_connected = false;
 static volatile bool cry_detected = false;
+static volatile float latest_temperature_c = 0.0f;
+static volatile float latest_humidity_pct = 0.0f;
+static volatile bool latest_temp_humidity_valid = false;
+static portMUX_TYPE dht11_spinlock = portMUX_INITIALIZER_UNLOCKED;
+static esp_netif_t *sta_netif = NULL;
+
+static esp_mqtt_client_handle_t dps_mqtt_client = NULL;
+static esp_mqtt_client_handle_t iotc_mqtt_client = NULL;
+static EventGroupHandle_t dps_event_group = NULL;
+static volatile bool mqtt_connected = false;
+static volatile bool dps_done = false;
+static volatile bool iotc_connecting = false;
+
+static char dps_operation_id[96] = {0};
+static char iotc_assigned_hub[128] = {0};
+static char iotc_derived_device_key[96] = {0};
+static char dps_sas_buf[512] = {0};
+static char dps_username_buf[192] = {0};
+static char hub_sas_buf[512] = {0};
+static char hub_username_buf[256] = {0};
+static char fan_state[8] = "off";
+static volatile bool fan_is_on = false;
+
+static esp_err_t http_event_handler(esp_http_client_event_t *evt);
+static bool json_get_string_value(const char *json, const char *key, char *out, size_t out_size);
+
+static void queue_audio_for_azure_upload(void) {
+    if (audio_buffer_upload == NULL || azure_upload_mutex == NULL) {
+        ESP_LOGW(TAG, "Azure upload buffer/mutex not ready");
+        return;
+    }
+
+    if (xSemaphoreTake(azure_upload_mutex, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Azure upload busy, dropping this clip");
+        return;
+    }
+
+    memcpy(audio_buffer_upload, audio_buffer_azure, SAMPLES_FOR_AZURE * sizeof(int16_t));
+    azure_upload_pending = true;
+    xSemaphoreGive(azure_upload_mutex);
+
+    if (azure_upload_task_handle != NULL) {
+        xTaskNotifyGive(azure_upload_task_handle);
+    }
+}
+
+static void relay_set_fan(bool on) {
+#if RELAY_ACTIVE_LOW
+    gpio_set_level((gpio_num_t)RELAY_IN1_PIN, on ? 0 : 1);
+#else
+    gpio_set_level((gpio_num_t)RELAY_IN1_PIN, on ? 1 : 0);
+#endif
+    fan_is_on = on;
+    strlcpy(fan_state, on ? "on" : "off", sizeof(fan_state));
+    ESP_LOGI(TAG, "Relay fan state: %s", fan_state);
+}
+
+static void relay_init(void) {
+    gpio_config_t io_conf = {};
+    io_conf.pin_bit_mask = (1ULL << RELAY_IN1_PIN);
+    io_conf.mode = GPIO_MODE_OUTPUT;
+    io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io_conf.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&io_conf);
+
+    // Safe default: fan OFF at boot.
+    relay_set_fan(false);
+}
+
+static bool parse_on_off_value(const char *payload, bool *out_on) {
+    if (!payload || !out_on) {
+        return false;
+    }
+
+    char value[16] = {0};
+    if (json_get_string_value(payload, "fan", value, sizeof(value)) ||
+        json_get_string_value(payload, "state", value, sizeof(value)) ||
+        json_get_string_value(payload, "value", value, sizeof(value))) {
+        for (size_t i = 0; value[i] != '\0'; i++) {
+            value[i] = (char)tolower((unsigned char)value[i]);
+        }
+
+        if (strcmp(value, "on") == 0 || strcmp(value, "1") == 0 || strcmp(value, "true") == 0) {
+            *out_on = true;
+            return true;
+        }
+        if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0 || strcmp(value, "false") == 0) {
+            *out_on = false;
+            return true;
+        }
+    }
+
+    if (strstr(payload, "\"fan\":true") || strstr(payload, "\"state\":true") || strstr(payload, "\"value\":true")) {
+        *out_on = true;
+        return true;
+    }
+    if (strstr(payload, "\"fan\":false") || strstr(payload, "\"state\":false") || strstr(payload, "\"value\":false")) {
+        *out_on = false;
+        return true;
+    }
+
+    return false;
+}
+
+static bool extract_topic_query_value(const char *topic, const char *key, char *out, size_t out_size) {
+    if (!topic || !key || !out || out_size < 2) {
+        return false;
+    }
+
+    char pattern[24] = {0};
+    snprintf(pattern, sizeof(pattern), "%s=", key);
+    const char *p = strstr(topic, pattern);
+    if (!p) {
+        return false;
+    }
+
+    p += strlen(pattern);
+    size_t i = 0;
+    while (p[i] != '\0' && p[i] != '&' && i < (out_size - 1)) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
+static void iotc_respond_direct_method(esp_mqtt_client_handle_t client,
+                                       const char *rid,
+                                       int status,
+                                       const char *payload) {
+    if (!client || !rid || rid[0] == '\0') {
+        return;
+    }
+
+    char resp_topic[128] = {0};
+    snprintf(resp_topic,
+             sizeof(resp_topic),
+             "$iothub/methods/res/%d/?$rid=%s",
+             status,
+             rid);
+
+    esp_mqtt_client_publish(client, resp_topic, payload ? payload : "{}", 0, 1, 0);
+}
+
+static void iotc_handle_direct_method(esp_mqtt_client_handle_t client,
+                                      const char *topic,
+                                      const char *payload) {
+    if (!client || !topic) {
+        return;
+    }
+
+    const char *prefix = "$iothub/methods/POST/";
+    size_t prefix_len = strlen(prefix);
+    if (strncmp(topic, prefix, prefix_len) != 0) {
+        return;
+    }
+
+    const char *method_start = topic + prefix_len;
+    const char *method_end = strstr(method_start, "/?");
+    if (!method_end) {
+        ESP_LOGW(MQTT_TAG, "Malformed direct method topic: %s", topic);
+        return;
+    }
+
+    char method_name[64] = {0};
+    size_t method_len = (size_t)(method_end - method_start);
+    if (method_len >= sizeof(method_name)) {
+        method_len = sizeof(method_name) - 1;
+    }
+    memcpy(method_name, method_start, method_len);
+
+    char rid[64] = {0};
+    if (!extract_topic_query_value(topic, "$rid", rid, sizeof(rid))) {
+        ESP_LOGW(MQTT_TAG, "Direct method without rid: %s", topic);
+        return;
+    }
+
+    ESP_LOGI(MQTT_TAG, "Direct method call: %s (rid=%s) payload=%s", method_name, rid, payload ? payload : "");
+
+    if (strcmp(method_name, "fanControl") == 0) {
+        bool on = fan_is_on;
+        bool parsed = false;
+        if (payload && payload[0] != '\0' && strcmp(payload, "null") != 0) {
+            bool parsed_on = false;
+            if (parse_on_off_value(payload, &parsed_on)) {
+                on = parsed_on;
+                parsed = true;
+            }
+        }
+
+        // If no explicit value is provided (empty/null), treat method as toggle.
+        if (!parsed) {
+            on = !fan_is_on;
+        }
+
+        relay_set_fan(on);
+
+        char response[96] = {0};
+        snprintf(response,
+                 sizeof(response),
+                 "{\"result\":\"ok\",\"fan\":\"%s\"}",
+                 fan_is_on ? "on" : "off");
+        iotc_respond_direct_method(client, rid, 200, response);
+        return;
+    }
+
+    iotc_respond_direct_method(client, rid, 404, "{\"error\":\"unknown_method\"}");
+}
+
+static bool is_cloud_network_ready(void) {
+    if (!wifi_connected || sta_netif == NULL) {
+        return false;
+    }
+
+    esp_netif_ip_info_t ip_info = {};
+    if (esp_netif_get_ip_info(sta_netif, &ip_info) != ESP_OK || ip_info.ip.addr == 0) {
+        return false;
+    }
+
+    esp_netif_dns_info_t dns_info = {};
+    if (esp_netif_get_dns_info(sta_netif, ESP_NETIF_DNS_MAIN, &dns_info) != ESP_OK) {
+        return false;
+    }
+
+    return dns_info.ip.u_addr.ip4.addr != 0;
+}
+
+static bool json_get_string_value(const char *json, const char *key, char *out, size_t out_size) {
+    if (!json || !key || !out || out_size < 2) {
+        return false;
+    }
+
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+
+    const char *k = strstr(json, pattern);
+    if (!k) {
+        return false;
+    }
+
+    const char *colon = strchr(k + strlen(pattern), ':');
+    if (!colon) {
+        return false;
+    }
+
+    const char *v = colon + 1;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') {
+        v++;
+    }
+
+    if (*v != '"') {
+        return false;
+    }
+    v++;
+
+    size_t i = 0;
+    while (*v && *v != '"' && i < (out_size - 1)) {
+        out[i++] = *v++;
+    }
+    out[i] = '\0';
+
+    return i > 0;
+}
+
+static bool url_encode(const char *src, char *dst, size_t dst_size) {
+    if (!src || !dst || dst_size == 0) {
+        return false;
+    }
+
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if ((c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            if (j + 1 >= dst_size) {
+                return false;
+            }
+            dst[j++] = (char)c;
+        } else {
+            if (j + 3 >= dst_size) {
+                return false;
+            }
+            snprintf(&dst[j], dst_size - j, "%%%02X", c);
+            j += 3;
+        }
+    }
+
+    if (j >= dst_size) {
+        return false;
+    }
+    dst[j] = '\0';
+    return true;
+}
+
+static bool hmac_sha256(const unsigned char *key, size_t key_len,
+                        const unsigned char *input, size_t input_len,
+                        unsigned char out[32]) {
+    const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!md_info) {
+        return false;
+    }
+
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    bool ok = false;
+
+    if (mbedtls_md_setup(&ctx, md_info, 1) == 0 &&
+        mbedtls_md_hmac_starts(&ctx, key, key_len) == 0 &&
+        mbedtls_md_hmac_update(&ctx, input, input_len) == 0 &&
+        mbedtls_md_hmac_finish(&ctx, out) == 0) {
+        ok = true;
+    }
+
+    mbedtls_md_free(&ctx);
+    return ok;
+}
+
+static bool derive_device_key_from_group_key(const char *group_key_b64,
+                                             const char *device_id,
+                                             char *out_device_key_b64,
+                                             size_t out_size) {
+    unsigned char group_key_bin[64] = {0};
+    size_t group_key_bin_len = 0;
+    if (mbedtls_base64_decode(group_key_bin,
+                              sizeof(group_key_bin),
+                              &group_key_bin_len,
+                              (const unsigned char *)group_key_b64,
+                              strlen(group_key_b64)) != 0) {
+        return false;
+    }
+
+    unsigned char hmac_out[32] = {0};
+    if (!hmac_sha256(group_key_bin,
+                     group_key_bin_len,
+                     (const unsigned char *)device_id,
+                     strlen(device_id),
+                     hmac_out)) {
+        return false;
+    }
+
+    size_t encoded_len = 0;
+    if (mbedtls_base64_encode((unsigned char *)out_device_key_b64,
+                              out_size,
+                              &encoded_len,
+                              hmac_out,
+                              sizeof(hmac_out)) != 0) {
+        return false;
+    }
+    out_device_key_b64[encoded_len] = '\0';
+    return true;
+}
+
+static bool generate_sas_token(const char *resource_uri,
+                               const char *key_b64,
+                               uint64_t expiry,
+                               const char *key_name,
+                               char *out_token,
+                               size_t out_size) {
+    char encoded_resource[256] = {0};
+    if (!url_encode(resource_uri, encoded_resource, sizeof(encoded_resource))) {
+        return false;
+    }
+
+    char to_sign[320] = {0};
+    snprintf(to_sign, sizeof(to_sign), "%s\n%llu", encoded_resource, (unsigned long long)expiry);
+
+    unsigned char key_bin[96] = {0};
+    size_t key_bin_len = 0;
+    if (mbedtls_base64_decode(key_bin,
+                              sizeof(key_bin),
+                              &key_bin_len,
+                              (const unsigned char *)key_b64,
+                              strlen(key_b64)) != 0) {
+        return false;
+    }
+
+    unsigned char hmac_out[32] = {0};
+    if (!hmac_sha256(key_bin,
+                     key_bin_len,
+                     (const unsigned char *)to_sign,
+                     strlen(to_sign),
+                     hmac_out)) {
+        return false;
+    }
+
+    char signature_b64[128] = {0};
+    size_t sig_len = 0;
+    if (mbedtls_base64_encode((unsigned char *)signature_b64,
+                              sizeof(signature_b64),
+                              &sig_len,
+                              hmac_out,
+                              sizeof(hmac_out)) != 0) {
+        return false;
+    }
+    signature_b64[sig_len] = '\0';
+
+    char encoded_signature[256] = {0};
+    if (!url_encode(signature_b64, encoded_signature, sizeof(encoded_signature))) {
+        return false;
+    }
+
+    if (key_name && key_name[0] != '\0') {
+        snprintf(out_token,
+                 out_size,
+                 "SharedAccessSignature sr=%s&sig=%s&se=%llu&skn=%s",
+                 encoded_resource,
+                 encoded_signature,
+                 (unsigned long long)expiry,
+                 key_name);
+    } else {
+        snprintf(out_token,
+                 out_size,
+                 "SharedAccessSignature sr=%s&sig=%s&se=%llu",
+                 encoded_resource,
+                 encoded_signature,
+                 (unsigned long long)expiry);
+    }
+
+    return strlen(out_token) < out_size;
+}
+
+static void dps_publish_query(void) {
+    if (!dps_mqtt_client || dps_operation_id[0] == '\0') {
+        return;
+    }
+
+    char topic[192];
+    snprintf(topic,
+             sizeof(topic),
+             "$dps/registrations/GET/iotdps-get-operationstatus/?$rid=%s&operationId=%s",
+             DPS_QUERY_RID,
+             dps_operation_id);
+
+    esp_mqtt_client_publish(dps_mqtt_client, topic, "", 0, 1, 0);
+}
+
+static void dps_mqtt_event_handler(void *handler_args,
+                                   esp_event_base_t base,
+                                   int32_t event_id,
+                                   void *event_data) {
+    (void)handler_args;
+    (void)base;
+    esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
+
+    switch (event_id) {
+        case MQTT_EVENT_CONNECTED: {
+            ESP_LOGI(MQTT_TAG, "DPS MQTT connected");
+            esp_mqtt_client_subscribe(event->client, "$dps/registrations/res/#", 1);
+            const char *payload = "{\"registrationId\":\"" IOTC_DEVICE_ID "\"}";
+            esp_mqtt_client_publish(event->client,
+                                    "$dps/registrations/PUT/iotdps-register/?$rid=" DPS_REGISTER_RID,
+                                    payload,
+                                    0,
+                                    1,
+                                    0);
+            break;
+        }
+
+        case MQTT_EVENT_DATA: {
+            char topic[192] = {0};
+            char data[512] = {0};
+
+            int tlen = event->topic_len < (int)(sizeof(topic) - 1) ? event->topic_len : (int)(sizeof(topic) - 1);
+            int dlen = event->data_len < (int)(sizeof(data) - 1) ? event->data_len : (int)(sizeof(data) - 1);
+            memcpy(topic, event->topic, tlen);
+            memcpy(data, event->data, dlen);
+
+            ESP_LOGI(MQTT_TAG, "DPS topic: %s", topic);
+            ESP_LOGI(MQTT_TAG, "DPS payload: %s", data);
+
+            if (strstr(topic, "/res/202/") != NULL) {
+                if (json_get_string_value(data, "operationId", dps_operation_id, sizeof(dps_operation_id))) {
+                    vTaskDelay(pdMS_TO_TICKS(2000));
+                    dps_publish_query();
+                } else {
+                    xEventGroupSetBits(dps_event_group, DPS_FAIL_BIT);
+                }
+            } else if (strstr(topic, "/res/401/") != NULL) {
+                ESP_LOGE(MQTT_TAG, "DPS unauthorized (401). Check ID scope / device ID / SAS key.");
+                xEventGroupSetBits(dps_event_group, DPS_FAIL_BIT);
+            } else if (strstr(topic, "/res/200/") != NULL) {
+                char status[32] = {0};
+                if (json_get_string_value(data, "status", status, sizeof(status)) && strcmp(status, "assigned") == 0) {
+                    if (json_get_string_value(data, "assignedHub", iotc_assigned_hub, sizeof(iotc_assigned_hub))) {
+                        dps_done = true;
+                        xEventGroupSetBits(dps_event_group, DPS_DONE_BIT);
+                    } else {
+                        xEventGroupSetBits(dps_event_group, DPS_FAIL_BIT);
+                    }
+                } else if (json_get_string_value(data, "operationId", dps_operation_id, sizeof(dps_operation_id))) {
+                    vTaskDelay(pdMS_TO_TICKS(2000));
+                    dps_publish_query();
+                } else {
+                    xEventGroupSetBits(dps_event_group, DPS_FAIL_BIT);
+                }
+            }
+            break;
+        }
+
+        case MQTT_EVENT_ERROR:
+            ESP_LOGE(MQTT_TAG, "DPS MQTT error");
+            xEventGroupSetBits(dps_event_group, DPS_FAIL_BIT);
+            break;
+
+        case MQTT_EVENT_DISCONNECTED:
+            ESP_LOGW(MQTT_TAG, "DPS MQTT disconnected");
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void iotc_handle_command_payload(const char *payload) {
+    if (!payload) {
+        return;
+    }
+
+    bool on = false;
+    if (parse_on_off_value(payload, &on)) {
+        relay_set_fan(on);
+        ESP_LOGI(MQTT_TAG, "Command received via C2D: fan=%s", fan_state);
+    } else {
+        ESP_LOGW(MQTT_TAG, "Unsupported fan command payload: %s", payload);
+    }
+}
+
+static void iotc_mqtt_event_handler(void *handler_args,
+                                    esp_event_base_t base,
+                                    int32_t event_id,
+                                    void *event_data) {
+    (void)handler_args;
+    (void)base;
+    esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
+
+    switch (event_id) {
+        case MQTT_EVENT_CONNECTED: {
+            mqtt_connected = true;
+            ESP_LOGI(MQTT_TAG, "IoT Central MQTT connected");
+
+            char c2d_topic[128];
+            snprintf(c2d_topic,
+                     sizeof(c2d_topic),
+                     "devices/%s/messages/devicebound/#",
+                     IOTC_DEVICE_ID);
+            esp_mqtt_client_subscribe(event->client, c2d_topic, 1);
+            esp_mqtt_client_subscribe(event->client, "$iothub/methods/POST/#", 1);
+            break;
+        }
+
+        case MQTT_EVENT_DISCONNECTED:
+            mqtt_connected = false;
+            ESP_LOGW(MQTT_TAG, "IoT Central MQTT disconnected, auto-reconnect active");
+            break;
+
+        case MQTT_EVENT_DATA: {
+            char topic[192] = {0};
+            char data[256] = {0};
+
+            int tlen = event->topic_len < (int)(sizeof(topic) - 1) ? event->topic_len : (int)(sizeof(topic) - 1);
+            int dlen = event->data_len < (int)(sizeof(data) - 1) ? event->data_len : (int)(sizeof(data) - 1);
+            memcpy(topic, event->topic, tlen);
+            memcpy(data, event->data, dlen);
+
+            ESP_LOGI(MQTT_TAG, "MQTT command topic: %s", topic);
+            ESP_LOGI(MQTT_TAG, "MQTT command payload: %s", data);
+            if (strncmp(topic, "$iothub/methods/POST/", strlen("$iothub/methods/POST/")) == 0) {
+                iotc_handle_direct_method(event->client, topic, data);
+            } else {
+                iotc_handle_command_payload(data);
+            }
+            break;
+        }
+
+        case MQTT_EVENT_ERROR:
+            ESP_LOGE(MQTT_TAG, "IoT Central MQTT error");
+            break;
+
+        default:
+            break;
+    }
+}
+
+static bool iotc_run_dps_and_connect(void) {
+    if (!is_cloud_network_ready()) {
+        ESP_LOGW(MQTT_TAG, "Network not ready (IP/DNS); delaying IoT Central DPS/MQTT connect");
+        return false;
+    }
+
+    if (iotc_mqtt_client != NULL) {
+        if (!mqtt_connected) {
+            ESP_LOGI(MQTT_TAG, "IoT Central client exists, requesting reconnect");
+            esp_mqtt_client_reconnect(iotc_mqtt_client);
+            return false;
+        }
+        ESP_LOGI(MQTT_TAG, "IoT Central already connected");
+        return true;
+    }
+
+    // IoT Central device connection page may provide a per-device primary key.
+    // Use it directly for DPS SAS auth.
+    strlcpy(iotc_derived_device_key, IOTC_ENROLLMENT_KEY, sizeof(iotc_derived_device_key));
+
+    char dps_resource_uri[192] = {0};
+    snprintf(dps_resource_uri,
+             sizeof(dps_resource_uri),
+             "%s/registrations/%s",
+             IOTC_ID_SCOPE,
+             IOTC_DEVICE_ID);
+
+    const uint64_t expiry = 4102444800ULL;
+    if (!generate_sas_token(dps_resource_uri,
+                            iotc_derived_device_key,
+                            expiry,
+                            NULL,
+                            dps_sas_buf,
+                            sizeof(dps_sas_buf))) {
+        ESP_LOGE(MQTT_TAG, "Failed to generate DPS SAS token");
+        return false;
+    }
+
+    snprintf(dps_username_buf,
+             sizeof(dps_username_buf),
+             "%s/registrations/%s/api-version=2019-03-31",
+             IOTC_ID_SCOPE,
+             IOTC_DEVICE_ID);
+
+    dps_event_group = xEventGroupCreate();
+    if (!dps_event_group) {
+        ESP_LOGE(MQTT_TAG, "Failed to create DPS event group");
+        return false;
+    }
+
+    esp_mqtt_client_config_t dps_cfg = {};
+    dps_cfg.broker.address.hostname = DPS_GLOBAL_ENDPOINT;
+    dps_cfg.broker.address.port = 8883;
+    dps_cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
+    dps_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+    dps_cfg.credentials.client_id = IOTC_DEVICE_ID;
+    dps_cfg.credentials.username = dps_username_buf;
+    dps_cfg.credentials.authentication.password = dps_sas_buf;
+    dps_cfg.network.disable_auto_reconnect = false;
+    dps_cfg.session.keepalive = 60;
+
+    dps_mqtt_client = esp_mqtt_client_init(&dps_cfg);
+    if (!dps_mqtt_client) {
+        ESP_LOGE(MQTT_TAG, "Failed to init DPS MQTT client");
+        vEventGroupDelete(dps_event_group);
+        dps_event_group = NULL;
+        return false;
+    }
+
+    esp_mqtt_client_register_event(dps_mqtt_client, MQTT_EVENT_ANY, dps_mqtt_event_handler, NULL);
+    esp_mqtt_client_start(dps_mqtt_client);
+
+    EventBits_t bits = xEventGroupWaitBits(dps_event_group,
+                                           DPS_DONE_BIT | DPS_FAIL_BIT,
+                                           pdTRUE,
+                                           pdFALSE,
+                                           pdMS_TO_TICKS(60000));
+
+    esp_mqtt_client_stop(dps_mqtt_client);
+    esp_mqtt_client_destroy(dps_mqtt_client);
+    dps_mqtt_client = NULL;
+
+    vEventGroupDelete(dps_event_group);
+    dps_event_group = NULL;
+
+    if ((bits & DPS_DONE_BIT) == 0 || iotc_assigned_hub[0] == '\0') {
+        ESP_LOGE(MQTT_TAG, "DPS failed (bits=0x%02x)", (unsigned)bits);
+        return false;
+    }
+
+    ESP_LOGI(MQTT_TAG, "DPS assigned hub: %s", iotc_assigned_hub);
+
+    char hub_resource_uri[256] = {0};
+    snprintf(hub_resource_uri,
+             sizeof(hub_resource_uri),
+             "%s/devices/%s",
+             iotc_assigned_hub,
+             IOTC_DEVICE_ID);
+
+    if (!generate_sas_token(hub_resource_uri,
+                            iotc_derived_device_key,
+                            expiry,
+                            NULL,
+                            hub_sas_buf,
+                            sizeof(hub_sas_buf))) {
+        ESP_LOGE(MQTT_TAG, "Failed to generate IoT Hub SAS token");
+        return false;
+    }
+
+    snprintf(hub_username_buf,
+             sizeof(hub_username_buf),
+             "%s/%s/?api-version=2021-04-12",
+             iotc_assigned_hub,
+             IOTC_DEVICE_ID);
+
+    esp_mqtt_client_config_t hub_cfg = {};
+    hub_cfg.broker.address.hostname = iotc_assigned_hub;
+    hub_cfg.broker.address.port = 8883;
+    hub_cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
+    hub_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+    hub_cfg.credentials.client_id = IOTC_DEVICE_ID;
+    hub_cfg.credentials.username = hub_username_buf;
+    hub_cfg.credentials.authentication.password = hub_sas_buf;
+    hub_cfg.network.disable_auto_reconnect = false;
+    hub_cfg.session.keepalive = 60;
+
+    iotc_mqtt_client = esp_mqtt_client_init(&hub_cfg);
+    if (!iotc_mqtt_client) {
+        ESP_LOGE(MQTT_TAG, "Failed to init IoT Hub MQTT client");
+        return false;
+    }
+
+    esp_mqtt_client_register_event(iotc_mqtt_client, MQTT_EVENT_ANY, iotc_mqtt_event_handler, NULL);
+    esp_mqtt_client_start(iotc_mqtt_client);
+    return true;
+}
+
+static void iotc_connection_task(void *arg) {
+    (void)arg;
+
+    while (1) {
+        if (wifi_connected && !mqtt_connected && !iotc_connecting) {
+            iotc_connecting = true;
+            ESP_LOGI(MQTT_TAG,
+                     "Attempting IoT Central DPS/MQTT connection (free_internal=%u)...",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+            bool ok = iotc_run_dps_and_connect();
+            if (!ok) {
+                ESP_LOGW(MQTT_TAG, "IoT Central connect attempt failed; will retry");
+            }
+            iotc_connecting = false;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+}
+
+// ======================= DHT11 + TEMPERATURE REPORTING =======================
+
+static void dht11_gpio_init(void) {
+    gpio_config_t io_conf = {};
+    io_conf.pin_bit_mask = (1ULL << DHT11_PIN);
+    io_conf.mode = GPIO_MODE_INPUT_OUTPUT;
+    io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io_conf.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&io_conf);
+    gpio_set_level((gpio_num_t)DHT11_PIN, 1);
+}
+
+static bool dht11_wait_level(int level, int timeout_us) {
+    int64_t start = esp_timer_get_time();
+    while (gpio_get_level((gpio_num_t)DHT11_PIN) != level) {
+        if ((esp_timer_get_time() - start) > timeout_us) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool dht11_read(float *temperature, float *humidity) {
+    if (temperature == NULL || humidity == NULL) {
+        return false;
+    }
+
+    uint8_t data[5] = {0};
+    bool ok = true;
+    int fail_stage = 0;
+
+    gpio_pullup_en((gpio_num_t)DHT11_PIN);
+    gpio_pulldown_dis((gpio_num_t)DHT11_PIN);
+    gpio_set_direction((gpio_num_t)DHT11_PIN, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)DHT11_PIN, 1);
+    esp_rom_delay_us(10);
+
+    // Start signal: host pulls line low for >=18ms, then releases for 20-40us.
+    gpio_set_level((gpio_num_t)DHT11_PIN, 0);
+    esp_rom_delay_us(20000);
+    gpio_set_level((gpio_num_t)DHT11_PIN, 1);
+    esp_rom_delay_us(30);
+
+    // Only lock during the response + 40-bit read window (~4ms).
+    taskENTER_CRITICAL(&dht11_spinlock);
+
+    gpio_set_direction((gpio_num_t)DHT11_PIN, GPIO_MODE_INPUT);
+    gpio_pullup_en((gpio_num_t)DHT11_PIN);
+    esp_rom_delay_us(5);
+
+    // Sensor response: ~80us low + ~80us high, then starts first data bit.
+    if (!dht11_wait_level(0, 500)) {
+        ok = false;
+        fail_stage = 1;
+    }
+    if (ok && !dht11_wait_level(1, 500)) {
+        ok = false;
+        fail_stage = 2;
+    }
+    if (ok && !dht11_wait_level(0, 500)) {
+        ok = false;
+        fail_stage = 3;
+    }
+
+    // Read 40 bits: each bit starts with ~50us low, then high pulse:
+    // ~26-28us => 0, ~70us => 1.
+    for (int i = 0; ok && i < 40; i++) {
+        if (!dht11_wait_level(1, 250)) {
+            ok = false;
+            fail_stage = 10 + i;
+            break;
+        }
+
+        int64_t high_start = esp_timer_get_time();
+        if (!dht11_wait_level(0, 250)) {
+            ok = false;
+            fail_stage = 60 + i;
+            break;
+        }
+        int64_t high_time = esp_timer_get_time() - high_start;
+
+        uint8_t bit = (high_time > 40) ? 1 : 0;
+        data[i / 8] = (uint8_t)((data[i / 8] << 1) | bit);
+    }
+
+    taskEXIT_CRITICAL(&dht11_spinlock);
+
+    if (!ok) {
+        ESP_LOGW(TEMP_TAG, "DHT11 read timeout at stage=%d on GPIO%d", fail_stage, DHT11_PIN);
+        return false;
+    }
+
+    uint8_t checksum = (uint8_t)(data[0] + data[1] + data[2] + data[3]);
+    if (checksum != data[4]) {
+        ESP_LOGW(TEMP_TAG,
+                 "DHT11 checksum mismatch: %u vs %u (raw=%u,%u,%u,%u,%u)",
+                 (unsigned)checksum,
+                 (unsigned)data[4],
+                 (unsigned)data[0],
+                 (unsigned)data[1],
+                 (unsigned)data[2],
+                 (unsigned)data[3],
+                 (unsigned)data[4]);
+        return false;
+    }
+
+    *humidity = (float)data[0] + ((float)data[1] * 0.1f);
+    *temperature = (float)data[2] + ((float)data[3] * 0.1f);
+    return true;
+}
+
+void send_temperature_to_server(float temperature, float humidity) {
+    if (!wifi_connected || !mqtt_connected || iotc_mqtt_client == NULL) {
+        ESP_LOGW(TEMP_TAG, "MQTT not connected, skipping telemetry publish");
+        return;
+    }
+
+    char payload[192];
+    snprintf(payload,
+             sizeof(payload),
+             "{\"temperature\":%.1f,\"humidity\":%.0f,\"cry_detected\":%s}",
+             temperature,
+             humidity,
+             cry_detected ? "true" : "false");
+
+    char topic[128];
+    snprintf(topic,
+             sizeof(topic),
+             "devices/%s/messages/events/",
+             IOTC_DEVICE_ID);
+
+    int msg_id = esp_mqtt_client_publish(iotc_mqtt_client, topic, payload, 0, 1, 0);
+    if (msg_id < 0) {
+        ESP_LOGW(TEMP_TAG, "Telemetry publish failed (msg_id=%d): %s", msg_id, payload);
+    } else {
+        ESP_LOGI(TEMP_TAG, "Telemetry published (msg_id=%d): %s", msg_id, payload);
+    }
+}
+
+void temperature_task(void *pvParameters) {
+    (void)pvParameters;
+
+    // DHT11 requires power-up stabilization time.
+    vTaskDelay(pdMS_TO_TICKS(2000));
+
+    while (1) {
+        float temperature = 0.0f;
+        float humidity = 0.0f;
+
+        bool read_ok = false;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (dht11_read(&temperature, &humidity)) {
+                read_ok = true;
+                break;
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+
+        if (read_ok) {
+            ESP_LOGI(TEMP_TAG, "DHT11: temperature=%.1f C humidity=%.0f%%", temperature, humidity);
+            latest_temperature_c = temperature;
+            latest_humidity_pct = humidity;
+            latest_temp_humidity_valid = true;
+            send_temperature_to_server(temperature, humidity);
+        } else {
+            ESP_LOGW(TEMP_TAG, "DHT11 read failed");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+}
 
 // ======================= WAV FILE CREATION =======================
 
@@ -617,7 +1578,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 static esp_err_t wifi_init(void) {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    sta_netif = esp_netif_create_default_wifi_sta();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -747,7 +1708,23 @@ static void send_audio_to_azure(int16_t *samples, size_t num_samples) {
         ESP_LOGW(TAG, "WiFi not connected, skipping Azure prediction");
         return;
     }
+
+    if (!is_cloud_network_ready()) {
+        ESP_LOGW(TAG, "Network IP/DNS not ready, skipping Azure prediction");
+        return;
+    }
     
+    // Skip only when memory is critically low.
+    const size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (internal_free < 25000 || internal_largest < 12000) {
+        ESP_LOGW(TAG,
+                 "Skipping Azure upload due low memory (internal_free=%u internal_largest=%u)",
+                 (unsigned)internal_free,
+                 (unsigned)internal_largest);
+        return;
+    }
+
     ESP_LOGI(TAG, "Preparing to send %zu samples (%.1f seconds) to Azure...",
              num_samples, (float)num_samples / I2S_SAMPLE_RATE);
 
@@ -904,8 +1881,8 @@ static void audio_capture_task(void *arg) {
                 if (last_azure_prediction_time == 0 || 
                     (current_time - last_azure_prediction_time) >= PREDICTION_INTERVAL_MS) {
                     
-                    ESP_LOGI(TAG, "Sending 10-second audio clip to Azure...");
-                    send_audio_to_azure(audio_buffer_azure, SAMPLES_FOR_AZURE);
+                    ESP_LOGI(TAG, "Queueing 10-second audio clip for Azure upload...");
+                    queue_audio_for_azure_upload();
                     last_azure_prediction_time = current_time;
                     
                     // Reset capture buffer for next 10-second window
@@ -925,6 +1902,28 @@ static void audio_capture_task(void *arg) {
         
         // Small delay to prevent watchdog issues
         vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+static void azure_upload_task(void *arg) {
+    (void)arg;
+
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        bool do_upload = false;
+        if (azure_upload_mutex && xSemaphoreTake(azure_upload_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            if (azure_upload_pending) {
+                azure_upload_pending = false;
+                do_upload = true;
+            }
+            xSemaphoreGive(azure_upload_mutex);
+        }
+
+        if (do_upload && audio_buffer_upload) {
+            ESP_LOGI(TAG, "Uploading queued 10-second audio clip to Azure...");
+            send_audio_to_azure(audio_buffer_upload, SAMPLES_FOR_AZURE);
+        }
     }
 }
 
@@ -980,6 +1979,10 @@ extern "C" void app_main(void) {
     audio_buffer_azure = (int16_t *)heap_caps_malloc(
         SAMPLES_FOR_AZURE * sizeof(int16_t),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);  // Use PSRAM for large buffer
+
+    audio_buffer_upload = (int16_t *)heap_caps_malloc(
+        SAMPLES_FOR_AZURE * sizeof(int16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     
     // If PSRAM not available, try internal RAM
     if (audio_buffer_azure == NULL) {
@@ -989,22 +1992,30 @@ extern "C" void app_main(void) {
             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     
-    if (audio_buffer_local == NULL || audio_buffer_azure == NULL) {
+    if (audio_buffer_local == NULL || audio_buffer_azure == NULL || audio_buffer_upload == NULL) {
         ESP_LOGE(TAG, "Failed to allocate audio buffers!");
-        ESP_LOGE(TAG, "Local buffer: %s, Azure buffer: %s",
+        ESP_LOGE(TAG, "Local buffer: %s, Azure buffer: %s, Upload buffer: %s",
                  audio_buffer_local ? "OK" : "FAILED",
-                 audio_buffer_azure ? "OK" : "FAILED");
+                 audio_buffer_azure ? "OK" : "FAILED",
+                 audio_buffer_upload ? "OK" : "FAILED");
         return;
     }
     
     ESP_LOGI(TAG, "Audio buffers allocated successfully");
     ESP_LOGI(TAG, "Local buffer: %d bytes", SAMPLES_FOR_LOCAL_INFERENCE * sizeof(int16_t));
     ESP_LOGI(TAG, "Azure buffer: %d bytes", SAMPLES_FOR_AZURE * sizeof(int16_t));
+    ESP_LOGI(TAG, "Upload buffer: %d bytes", SAMPLES_FOR_AZURE * sizeof(int16_t));
     
     // Create mutex for audio buffer access
     audio_mutex = xSemaphoreCreateMutex();
     if (audio_mutex == NULL) {
         ESP_LOGE(TAG, "Failed to create audio mutex");
+        return;
+    }
+
+    azure_upload_mutex = xSemaphoreCreateMutex();
+    if (azure_upload_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create Azure upload mutex");
         return;
     }
     
@@ -1025,6 +2036,19 @@ extern "C" void app_main(void) {
     // Wait a moment for WiFi to connect
     ESP_LOGI(TAG, "Waiting for WiFi connection...");
     vTaskDelay(pdMS_TO_TICKS(5000));
+
+    // Give WiFi additional time so IoT Central can connect before audio load ramps up.
+    for (int i = 0; i < 40 && !wifi_connected; i++) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+
+    dht11_gpio_init();
+    relay_init();
+
+    // First IoT Central connect attempt before starting heavy audio tasks.
+    if (!iotc_run_dps_and_connect()) {
+        ESP_LOGW(MQTT_TAG, "Initial IoT Central connect failed; background retries will continue");
+    }
     
     // Create tasks
     xTaskCreatePinnedToCore(
@@ -1036,6 +2060,16 @@ extern "C" void app_main(void) {
         NULL,
         1  // Pin to core 1
     );
+
+    xTaskCreatePinnedToCore(
+        azure_upload_task,
+        "azure_upload_task",
+        8192,
+        NULL,
+        4,
+        &azure_upload_task_handle,
+        0
+    );
     
     xTaskCreate(
         status_task,
@@ -1043,6 +2077,24 @@ extern "C" void app_main(void) {
         4096,
         NULL,
         1,
+        NULL
+    );
+
+    xTaskCreate(
+        temperature_task,
+        "temperature_task",
+        4096,
+        NULL,
+        5,
+        NULL
+    );
+
+    xTaskCreate(
+        iotc_connection_task,
+        "iotc_connection_task",
+        8192,
+        NULL,
+        4,
         NULL
     );
     

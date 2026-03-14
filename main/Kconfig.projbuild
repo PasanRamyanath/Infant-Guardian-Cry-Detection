@@ -18,4 +18,22 @@ menu "Baby Cry Detector"
         help
             Full URL for the Azure endpoint that accepts multipart/form-data with field name 'file'.
 
+    config BABY_CRY_IOTC_ID_SCOPE
+        string "Azure IoT Central ID scope"
+        default "0ne01015F43"
+        help
+            ID scope from Azure IoT Central -> Device connection groups.
+
+    config BABY_CRY_IOTC_DEVICE_ID
+        string "Azure IoT Central device ID"
+        default "kqofyk435t"
+        help
+            Device ID registered in Azure IoT Central.
+
+    config BABY_CRY_IOTC_PRIMARY_KEY
+        string "Azure IoT Central enrollment primary key"
+        default "rCFgHSP3b1lko98VdwgiGhvGwbx4DFyT/mZqoJGrbk4="
+        help
+            Symmetric key from enrollment group. Device key is derived from this and device ID.
+
 endmenu
