@@ -290,8 +290,8 @@ static bool wifi_scan_and_log_target_ap(const char *ssid, wifi_ap_record_t *out_
 
 // WiFi credentials are hardcoded (per request).
 // Note: this stores credentials in the firmware binary.
-static const char *WIFI_SSID = "pasan";
-static const char *WIFI_PASS = "lello123";
+static const char *WIFI_SSID = "vishmith";
+static const char *WIFI_PASS = "Vishmith0327";
 
 // Azure prediction URL remains configurable via menuconfig.
 #define AZURE_API_URL CONFIG_BABY_CRY_AZURE_API_URL
@@ -340,30 +340,31 @@ static const char *WIFI_PASS = "lello123";
 // Relay control (5V relay module input from ESP32 GPIO).
 // Update this pin to the GPIO you wire to IN1 on the relay module.
 #define RELAY_IN1_PIN 5
+// Second channel for LED bulb relay (IN2 / K2).
+#define RELAY_IN2_PIN 6
 // Most 5V relay modules are active-low: GPIO LOW -> relay ON.
 #define RELAY_ACTIVE_LOW 1
 
 // Detection configuration
-#define CRY_CONFIDENCE_THRESHOLD    0.6f    // Minimum confidence to consider as crying
+#define CRY_CONFIDENCE_THRESHOLD    0.71f   // Minimum confidence to consider as crying
 #define AUDIO_CAPTURE_DURATION_SEC  10      // Seconds of audio to capture for Azure
 #define PREDICTION_INTERVAL_MS      10000   // 10 second intervals between predictions
 
 // Buffer sizes
 #define SAMPLES_FOR_LOCAL_INFERENCE EI_CLASSIFIER_RAW_SAMPLE_COUNT  // 16000 samples (1 second)
 #define SAMPLES_FOR_AZURE           (I2S_SAMPLE_RATE * AUDIO_CAPTURE_DURATION_SEC) // 160000 samples (10 seconds)
+#define AZURE_UPLOAD_QUEUE_LENGTH   1
 
 // ======================= GLOBAL VARIABLES =======================
 
 static int16_t *audio_buffer_local = nullptr;       // Buffer for local inference (1 second)
 static int16_t *audio_buffer_azure = nullptr;       // Buffer for 10-second capture
-static int16_t *audio_buffer_upload = nullptr;      // Snapshot buffer for async Azure upload
 
 static i2s_chan_handle_t i2s_rx_handle = nullptr;
 
 static SemaphoreHandle_t audio_mutex = nullptr;
-static SemaphoreHandle_t azure_upload_mutex = nullptr;
-static TaskHandle_t azure_upload_task_handle = nullptr;
-static volatile bool azure_upload_pending = false;
+static QueueHandle_t azure_upload_queue = nullptr;
+static volatile bool azure_clip_inflight = false;
 static volatile bool is_capturing_for_azure = false;
 static volatile bool wifi_connected = false;
 static volatile bool cry_detected = false;
@@ -388,28 +389,41 @@ static char dps_username_buf[192] = {0};
 static char hub_sas_buf[512] = {0};
 static char hub_username_buf[256] = {0};
 static char fan_state[8] = "off";
+static char led_state[8] = "off";
 static volatile bool fan_is_on = false;
+static volatile bool led_is_on = false;
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt);
 static bool json_get_string_value(const char *json, const char *key, char *out, size_t out_size);
 
 static void queue_audio_for_azure_upload(void) {
-    if (audio_buffer_upload == NULL || azure_upload_mutex == NULL) {
-        ESP_LOGW(TAG, "Azure upload buffer/mutex not ready");
+    if (azure_upload_queue == NULL) {
+        ESP_LOGW(TAG, "Azure upload queue not ready");
         return;
     }
 
-    if (xSemaphoreTake(azure_upload_mutex, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "Azure upload busy, dropping this clip");
-        return;
+    const size_t clip_bytes = SAMPLES_FOR_AZURE * sizeof(int16_t);
+    int16_t *clip = NULL;
+    while (clip == NULL) {
+        clip = (int16_t *)heap_caps_malloc(clip_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (clip == NULL) {
+            clip = (int16_t *)heap_caps_malloc(clip_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+
+        if (clip == NULL) {
+            ESP_LOGW(TAG, "Failed to allocate clip buffer (%u bytes), retrying...", (unsigned)clip_bytes);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
     }
 
-    memcpy(audio_buffer_upload, audio_buffer_azure, SAMPLES_FOR_AZURE * sizeof(int16_t));
-    azure_upload_pending = true;
-    xSemaphoreGive(azure_upload_mutex);
+    memcpy(clip, audio_buffer_azure, clip_bytes);
 
-    if (azure_upload_task_handle != NULL) {
-        xTaskNotifyGive(azure_upload_task_handle);
+    ESP_LOGI(TAG, "Queueing clip for Azure upload (queue depth: %u)",
+             (unsigned)uxQueueMessagesWaiting(azure_upload_queue));
+
+    if (xQueueSend(azure_upload_queue, &clip, portMAX_DELAY) != pdTRUE) {
+        ESP_LOGE(TAG, "Failed to enqueue clip for Azure upload");
+        free(clip);
     }
 }
 
@@ -424,17 +438,29 @@ static void relay_set_fan(bool on) {
     ESP_LOGI(TAG, "Relay fan state: %s", fan_state);
 }
 
+static void relay_set_led(bool on) {
+#if RELAY_ACTIVE_LOW
+    gpio_set_level((gpio_num_t)RELAY_IN2_PIN, on ? 0 : 1);
+#else
+    gpio_set_level((gpio_num_t)RELAY_IN2_PIN, on ? 1 : 0);
+#endif
+    led_is_on = on;
+    strlcpy(led_state, on ? "on" : "off", sizeof(led_state));
+    ESP_LOGI(TAG, "Relay LED state: %s", led_state);
+}
+
 static void relay_init(void) {
     gpio_config_t io_conf = {};
-    io_conf.pin_bit_mask = (1ULL << RELAY_IN1_PIN);
+    io_conf.pin_bit_mask = (1ULL << RELAY_IN1_PIN) | (1ULL << RELAY_IN2_PIN);
     io_conf.mode = GPIO_MODE_OUTPUT;
     io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
     io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     io_conf.intr_type = GPIO_INTR_DISABLE;
     gpio_config(&io_conf);
 
-    // Safe default: fan OFF at boot.
+    // Safe default: fan and LED OFF at boot.
     relay_set_fan(false);
+    relay_set_led(false);
 }
 
 static bool parse_on_off_value(const char *payload, bool *out_on) {
@@ -444,6 +470,7 @@ static bool parse_on_off_value(const char *payload, bool *out_on) {
 
     char value[16] = {0};
     if (json_get_string_value(payload, "fan", value, sizeof(value)) ||
+        json_get_string_value(payload, "led", value, sizeof(value)) ||
         json_get_string_value(payload, "state", value, sizeof(value)) ||
         json_get_string_value(payload, "value", value, sizeof(value))) {
         for (size_t i = 0; value[i] != '\0'; i++) {
@@ -460,11 +487,11 @@ static bool parse_on_off_value(const char *payload, bool *out_on) {
         }
     }
 
-    if (strstr(payload, "\"fan\":true") || strstr(payload, "\"state\":true") || strstr(payload, "\"value\":true")) {
+    if (strstr(payload, "\"fan\":true") || strstr(payload, "\"led\":true") || strstr(payload, "\"state\":true") || strstr(payload, "\"value\":true")) {
         *out_on = true;
         return true;
     }
-    if (strstr(payload, "\"fan\":false") || strstr(payload, "\"state\":false") || strstr(payload, "\"value\":false")) {
+    if (strstr(payload, "\"fan\":false") || strstr(payload, "\"led\":false") || strstr(payload, "\"state\":false") || strstr(payload, "\"value\":false")) {
         *out_on = false;
         return true;
     }
@@ -570,6 +597,33 @@ static void iotc_handle_direct_method(esp_mqtt_client_handle_t client,
                  sizeof(response),
                  "{\"result\":\"ok\",\"fan\":\"%s\"}",
                  fan_is_on ? "on" : "off");
+        iotc_respond_direct_method(client, rid, 200, response);
+        return;
+    }
+
+    if (strcmp(method_name, "CotMobile") == 0) {
+        bool on = led_is_on;
+        bool parsed = false;
+        if (payload && payload[0] != '\0' && strcmp(payload, "null") != 0) {
+            bool parsed_on = false;
+            if (parse_on_off_value(payload, &parsed_on)) {
+                on = parsed_on;
+                parsed = true;
+            }
+        }
+
+        // Keep behavior same as fan: empty/null payload toggles state.
+        if (!parsed) {
+            on = !led_is_on;
+        }
+
+        relay_set_led(on);
+
+        char response[96] = {0};
+        snprintf(response,
+                 sizeof(response),
+                 "{\"result\":\"ok\",\"led\":\"%s\"}",
+                 led_is_on ? "on" : "off");
         iotc_respond_direct_method(client, rid, 200, response);
         return;
     }
@@ -1703,15 +1757,15 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt) {
  * @param samples Audio samples buffer
  * @param num_samples Number of samples (should be SAMPLES_FOR_AZURE)
  */
-static void send_audio_to_azure(int16_t *samples, size_t num_samples) {
+static bool send_audio_to_azure(int16_t *samples, size_t num_samples) {
     if (!wifi_connected) {
         ESP_LOGW(TAG, "WiFi not connected, skipping Azure prediction");
-        return;
+        return false;
     }
 
     if (!is_cloud_network_ready()) {
         ESP_LOGW(TAG, "Network IP/DNS not ready, skipping Azure prediction");
-        return;
+        return false;
     }
     
     // Skip only when memory is critically low.
@@ -1722,7 +1776,7 @@ static void send_audio_to_azure(int16_t *samples, size_t num_samples) {
                  "Skipping Azure upload due low memory (internal_free=%u internal_largest=%u)",
                  (unsigned)internal_free,
                  (unsigned)internal_largest);
-        return;
+        return false;
     }
 
     ESP_LOGI(TAG, "Preparing to send %zu samples (%.1f seconds) to Azure...",
@@ -1777,7 +1831,7 @@ static void send_audio_to_azure(int16_t *samples, size_t num_samples) {
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-        return;
+        return false;
     }
 
     // Assemble multipart data: header + WAV(header+PCM) + footer
@@ -1808,15 +1862,21 @@ static void send_audio_to_azure(int16_t *samples, size_t num_samples) {
     ESP_LOGI(TAG, "Sending %zu bytes to Azure...", total_size);
     
     esp_err_t err = esp_http_client_perform(client);
+    bool upload_ok = false;
     if (err == ESP_OK) {
         int status_code = esp_http_client_get_status_code(client);
         ESP_LOGI(TAG, "HTTP POST Status = %d", status_code);
+        upload_ok = (status_code >= 200 && status_code < 300);
+        if (!upload_ok) {
+            ESP_LOGW(TAG, "Azure returned non-success status: %d", status_code);
+        }
     } else {
         ESP_LOGE(TAG, "HTTP POST failed: %s", esp_err_to_name(err));
     }
     
     esp_http_client_cleanup(client);
     free(post_data);
+    return upload_ok;
 }
 
 // ======================= AUDIO CAPTURE TASK =======================
@@ -1831,8 +1891,9 @@ static void audio_capture_task(void *arg) {
     run_classifier_init();
     
     uint32_t azure_capture_index = 0;
-    uint64_t last_azure_prediction_time = 0;
     bool currently_crying = false;
+    bool azure_capture_active = false;
+    bool discard_logged_while_busy = false;
     
     while (1) {
         // Read 1 second of audio for local inference
@@ -1848,54 +1909,56 @@ static void audio_capture_task(void *arg) {
         
         // Run local inference
         bool local_cry_detected = run_local_inference();
-        
-        if (local_cry_detected) {
-            if (!currently_crying) {
-                ESP_LOGI(TAG, "*** CRY DETECTED! Starting 10-second capture for Azure ***");
-                currently_crying = true;
-                azure_capture_index = 0;
-                is_capturing_for_azure = true;
+
+        if (local_cry_detected && !currently_crying) {
+            currently_crying = true;
+        } else if (!local_cry_detected && currently_crying) {
+            ESP_LOGI(TAG, "Crying stopped");
+            currently_crying = false;
+        }
+
+        // Start one full 10-second capture as soon as cry is detected once,
+        // but only if no previous clip is still pending/uploading.
+        if (local_cry_detected && !azure_capture_active && !azure_clip_inflight) {
+            ESP_LOGI(TAG, "*** CRY DETECTED! Starting 10-second capture for Azure ***");
+            azure_capture_active = true;
+            azure_clip_inflight = true;
+            is_capturing_for_azure = true;
+            azure_capture_index = 0;
+            discard_logged_while_busy = false;
+        } else if (local_cry_detected && !azure_capture_active && azure_clip_inflight) {
+            if (!discard_logged_while_busy) {
+                ESP_LOGW(TAG, "Cry detected while previous 10-second clip is pending/uploading; discarding this trigger");
+                discard_logged_while_busy = true;
             }
-            
-            // Copy samples to Azure buffer
-            if (azure_capture_index < SAMPLES_FOR_AZURE) {
-                size_t samples_to_copy = SAMPLES_FOR_LOCAL_INFERENCE;
-                if (azure_capture_index + samples_to_copy > SAMPLES_FOR_AZURE) {
-                    samples_to_copy = SAMPLES_FOR_AZURE - azure_capture_index;
-                }
-                
-                memcpy(&audio_buffer_azure[azure_capture_index], 
-                       audio_buffer_local, 
-                       samples_to_copy * sizeof(int16_t));
-                azure_capture_index += samples_to_copy;
-                
-                ESP_LOGI(TAG, "Captured %lu / %d samples for Azure (%.1f seconds)",
-                         (unsigned long)azure_capture_index, SAMPLES_FOR_AZURE,
-                         (float)azure_capture_index / I2S_SAMPLE_RATE);
+        } else if (!local_cry_detected) {
+            discard_logged_while_busy = false;
+        }
+
+        // Continue filling the full 10-second clip even if local inference turns quiet.
+        if (azure_capture_active && azure_capture_index < SAMPLES_FOR_AZURE) {
+            size_t samples_to_copy = SAMPLES_FOR_LOCAL_INFERENCE;
+            if (azure_capture_index + samples_to_copy > SAMPLES_FOR_AZURE) {
+                samples_to_copy = SAMPLES_FOR_AZURE - azure_capture_index;
             }
-            
-            // Check if we have 10 seconds of audio and enough time has passed
-            uint64_t current_time = esp_timer_get_time() / 1000;  // Convert to ms
-            
-            if (azure_capture_index >= SAMPLES_FOR_AZURE) {
-                if (last_azure_prediction_time == 0 || 
-                    (current_time - last_azure_prediction_time) >= PREDICTION_INTERVAL_MS) {
-                    
-                    ESP_LOGI(TAG, "Queueing 10-second audio clip for Azure upload...");
-                    queue_audio_for_azure_upload();
-                    last_azure_prediction_time = current_time;
-                    
-                    // Reset capture buffer for next 10-second window
-                    azure_capture_index = 0;
-                }
-            }
-        } else {
-            if (currently_crying) {
-                ESP_LOGI(TAG, "Crying stopped");
-                currently_crying = false;
-                is_capturing_for_azure = false;
-                azure_capture_index = 0;
-            }
+
+            memcpy(&audio_buffer_azure[azure_capture_index],
+                   audio_buffer_local,
+                   samples_to_copy * sizeof(int16_t));
+            azure_capture_index += samples_to_copy;
+
+            ESP_LOGI(TAG, "Captured %lu / %d samples for Azure (%.1f seconds)",
+                     (unsigned long)azure_capture_index, SAMPLES_FOR_AZURE,
+                     (float)azure_capture_index / I2S_SAMPLE_RATE);
+        }
+
+        if (azure_capture_active && azure_capture_index >= SAMPLES_FOR_AZURE) {
+            ESP_LOGI(TAG, "Queueing 10-second audio clip for Azure upload...");
+            queue_audio_for_azure_upload();
+
+            azure_capture_active = false;
+            is_capturing_for_azure = false;
+            azure_capture_index = 0;
         }
         
         cry_detected = currently_crying;
@@ -1909,20 +1972,22 @@ static void azure_upload_task(void *arg) {
     (void)arg;
 
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-        bool do_upload = false;
-        if (azure_upload_mutex && xSemaphoreTake(azure_upload_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            if (azure_upload_pending) {
-                azure_upload_pending = false;
-                do_upload = true;
-            }
-            xSemaphoreGive(azure_upload_mutex);
+        int16_t *clip = NULL;
+        if (azure_upload_queue == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
         }
 
-        if (do_upload && audio_buffer_upload) {
+        if (xQueueReceive(azure_upload_queue, &clip, portMAX_DELAY) == pdTRUE && clip != NULL) {
             ESP_LOGI(TAG, "Uploading queued 10-second audio clip to Azure...");
-            send_audio_to_azure(audio_buffer_upload, SAMPLES_FOR_AZURE);
+            while (!send_audio_to_azure(clip, SAMPLES_FOR_AZURE)) {
+                ESP_LOGW(TAG, "Azure upload failed, will retry this same 10-second clip in 5 seconds");
+                vTaskDelay(pdMS_TO_TICKS(5000));
+            }
+
+            free(clip);
+            azure_clip_inflight = false;
+            ESP_LOGI(TAG, "Azure inference complete for queued clip; new cry triggers are now allowed");
         }
     }
 }
@@ -1980,10 +2045,6 @@ extern "C" void app_main(void) {
         SAMPLES_FOR_AZURE * sizeof(int16_t),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);  // Use PSRAM for large buffer
 
-    audio_buffer_upload = (int16_t *)heap_caps_malloc(
-        SAMPLES_FOR_AZURE * sizeof(int16_t),
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    
     // If PSRAM not available, try internal RAM
     if (audio_buffer_azure == NULL) {
         ESP_LOGW(TAG, "PSRAM not available, using internal RAM for Azure buffer");
@@ -1992,19 +2053,17 @@ extern "C" void app_main(void) {
             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     
-    if (audio_buffer_local == NULL || audio_buffer_azure == NULL || audio_buffer_upload == NULL) {
+    if (audio_buffer_local == NULL || audio_buffer_azure == NULL) {
         ESP_LOGE(TAG, "Failed to allocate audio buffers!");
-        ESP_LOGE(TAG, "Local buffer: %s, Azure buffer: %s, Upload buffer: %s",
+        ESP_LOGE(TAG, "Local buffer: %s, Azure buffer: %s",
                  audio_buffer_local ? "OK" : "FAILED",
-                 audio_buffer_azure ? "OK" : "FAILED",
-                 audio_buffer_upload ? "OK" : "FAILED");
+                 audio_buffer_azure ? "OK" : "FAILED");
         return;
     }
     
     ESP_LOGI(TAG, "Audio buffers allocated successfully");
     ESP_LOGI(TAG, "Local buffer: %d bytes", SAMPLES_FOR_LOCAL_INFERENCE * sizeof(int16_t));
     ESP_LOGI(TAG, "Azure buffer: %d bytes", SAMPLES_FOR_AZURE * sizeof(int16_t));
-    ESP_LOGI(TAG, "Upload buffer: %d bytes", SAMPLES_FOR_AZURE * sizeof(int16_t));
     
     // Create mutex for audio buffer access
     audio_mutex = xSemaphoreCreateMutex();
@@ -2013,9 +2072,9 @@ extern "C" void app_main(void) {
         return;
     }
 
-    azure_upload_mutex = xSemaphoreCreateMutex();
-    if (azure_upload_mutex == NULL) {
-        ESP_LOGE(TAG, "Failed to create Azure upload mutex");
+    azure_upload_queue = xQueueCreate(AZURE_UPLOAD_QUEUE_LENGTH, sizeof(int16_t *));
+    if (azure_upload_queue == NULL) {
+        ESP_LOGE(TAG, "Failed to create Azure upload queue");
         return;
     }
     
@@ -2067,7 +2126,7 @@ extern "C" void app_main(void) {
         8192,
         NULL,
         4,
-        &azure_upload_task_handle,
+        NULL,
         0
     );
     
